@@ -14,13 +14,13 @@ pywinrm[kerberos,credssp]==0.4.3
 cryptography==50.0.0
 alembic==1.13.1
 requests==2.33.0
-dnspython==2.9.0
+dnspython==2.9.2
 passlib[bcrypt]==1.7.4
 bcrypt==3.2.2
 python-jose[cryptography]==3.5.0
 # Transitive via python-jose/pysnmp/rsa. Pinned because 0.4.8 carries four
 # parser DoS CVEs; python-jose <3.5.0 held it below 0.5.0.
-pyasn1==0.6.4
+pyasn1==0.6.5
 ldap3==2.9.1
 prometheus-client==0.20.0
 pysnmp==6.2.6
