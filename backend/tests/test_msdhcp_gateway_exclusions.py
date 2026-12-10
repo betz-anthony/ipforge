@@ -38,3 +38,40 @@ def test_get_scope_exclusions_empty_when_none_configured():
     p = _provider()
     p._run = lambda ps: "[]"
     assert p.get_scope_exclusions("10.10.0.0") == []
+
+
+_NOT_SET = ("Get-DhcpServerv4OptionValue : Failed to get option value of 3 on DHCP "
+            "server dc01. FullyQualifiedErrorId : DHCP 20010,Get-DhcpServerv4OptionValue")
+
+
+def test_get_scope_gateway_none_when_router_option_not_set():
+    """DHCP 20010 means the scope has no router option — not a failure, so it
+    must not abort the scope's exclusions fetch."""
+    import pytest
+    p = _provider()
+
+    def run(ps):
+        raise RuntimeError(_NOT_SET)
+    p._run = run
+    assert p.get_scope_gateway("10.30.96.0") is None
+
+    def other(ps):
+        raise RuntimeError("Access is denied")
+    p._run = other
+    with pytest.raises(RuntimeError):
+        p.get_scope_gateway("10.30.96.0")
+
+
+def test_get_scope_config_tolerates_option_not_set():
+    p = _provider()
+    calls = []
+
+    def run(ps):
+        calls.append(ps)
+        if "OptionValue" in ps:
+            raise RuntimeError(_NOT_SET)
+        return json.dumps({"LeaseSeconds": 3600})
+    p._run = run
+    cfg = p.get_scope_config("10.30.96.0")
+    assert cfg.options == [] and cfg.lease_seconds == 3600
+

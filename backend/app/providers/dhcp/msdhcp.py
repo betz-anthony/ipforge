@@ -22,6 +22,14 @@ def _is_v6(scope_id: str) -> bool:
     return ":" in scope_id
 
 
+def _option_not_set(e: Exception) -> bool:
+    """DHCP error 20010 — Get-DhcpServerv4OptionValue raises (ObjectNotFound)
+    when the requested option simply isn't configured, which is a normal state
+    rather than a failure."""
+    msg = str(e)
+    return "20010" in msg or "Failed to get option value" in msg
+
+
 def _dash_mac(mac: str) -> str:
     """Add/Set-DhcpServerv4Reservation's -ClientId requires dash-delimited
     hex (aa-bb-cc-dd-ee-ff) — IPForge's own canonical MAC form is colon-
@@ -257,10 +265,15 @@ class MSDHCPProvider(DHCPProvider):
     def get_scope_gateway(self, scope_id: str) -> str | None:
         if _is_v6(scope_id):
             return None  # v4 only for this pass
-        out = self._run(
-            f"Get-DhcpServerv4OptionValue -OptionId 3 -ScopeId {ps_quote(scope_id)} "
-            f"-ComputerName {ps_quote(self._dhcp_server)} | ConvertTo-Json -Depth 3"
-        )
+        try:
+            out = self._run(
+                f"Get-DhcpServerv4OptionValue -OptionId 3 -ScopeId {ps_quote(scope_id)} "
+                f"-ComputerName {ps_quote(self._dhcp_server)} | ConvertTo-Json -Depth 3"
+            )
+        except RuntimeError as e:
+            if _option_not_set(e):
+                return None  # scope has no router option
+            raise
         results = self._parse_json(out)
         for r in results:
             values = r.get("Value") or []
@@ -273,10 +286,15 @@ class MSDHCPProvider(DHCPProvider):
             return DHCPScopeConfig()  # v4 only for this pass
         server, scope = ps_quote(self._dhcp_server), ps_quote(scope_id)
         # Without -All this returns only options set on the scope itself.
-        out = self._run(
-            f"Get-DhcpServerv4OptionValue -ScopeId {scope} -ComputerName {server} "
-            "| ConvertTo-Json -Depth 3"
-        )
+        try:
+            out = self._run(
+                f"Get-DhcpServerv4OptionValue -ScopeId {scope} -ComputerName {server} "
+                "| ConvertTo-Json -Depth 3"
+            )
+        except RuntimeError as e:
+            if not _option_not_set(e):
+                raise
+            out = "[]"  # scope defines no options
         options = []
         for r in self._parse_json(out):
             code = r.get("OptionId")
