@@ -116,8 +116,15 @@ class MSDHCPProvider(DHCPProvider):
                 f"Get-DhcpServerv6Scope -ComputerName {ps_quote(self._dhcp_server)} "
                 "| ConvertTo-Json -Depth 3"
             )
-        except RuntimeError:
-            return []
+        except RuntimeError as e:
+            # Only "nothing there" (ObjectNotFound / DHCP 20010) means this
+            # server has no IPv6 scopes. Anything else (access denied,
+            # timeout, ...) is a real failure: raising keeps the previous
+            # scope cache instead of silently dropping every IPv6 scope.
+            if "ObjectNotFound" in str(e) or "20010" in str(e):
+                return []
+            logger.error("msdhcp %s: Get-DhcpServerv6Scope failed: %s", self.source, e)
+            raise
         return [
             DHCPScope(
                 scope_id=s["Prefix"]["IPAddressToString"],
