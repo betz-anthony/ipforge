@@ -102,3 +102,23 @@ def test_failed_config_fetch_keeps_last_good_cache(client, db):
     scope = client.get("/api/v1/dhcp/scopes").json()[0]
     assert scope["lease_seconds"] == 7200
     assert db.query(CachedDHCPScopeConfig).count() == 1
+
+
+def test_manual_sync_trigger_forces_dhcp_config_refresh(client):
+    from unittest.mock import patch
+    calls = []
+
+    class _ImmediateThread:
+        def __init__(self, target, kwargs=None, daemon=None, **_):
+            self.target, self.kwargs = target, kwargs or {}
+
+        def start(self):
+            self.target(**self.kwargs)
+
+    with patch("app.sync.sync_dhcp", lambda **kw: calls.append(("dhcp", kw))), \
+         patch("app.sync.sync_dns", lambda **kw: calls.append(("dns", kw))), \
+         patch("app.api.sync.threading.Thread", _ImmediateThread):
+        assert client.post("/api/v1/sync/trigger?type=dhcp").status_code == 200
+        client.post("/api/v1/sync/trigger?type=dns")
+    assert ("dhcp", {"force_config": True}) in calls
+    assert ("dns", {}) in calls

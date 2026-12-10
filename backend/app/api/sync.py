@@ -35,5 +35,8 @@ def get_sync_status(db: Session = Depends(get_db)):
 def trigger_sync(type: str | None = Query(None)):
     from app.sync import sync_dns, sync_dhcp, sync_all
     fn = {"dns": sync_dns, "dhcp": sync_dhcp}.get(type or "", sync_all)
-    threading.Thread(target=fn, daemon=True).start()
+    # A manual sync also refreshes the slow-changing DHCP scope settings that
+    # background passes cache.
+    kwargs = {} if fn is sync_dns else {"force_config": True}
+    threading.Thread(target=fn, kwargs=kwargs, daemon=True).start()
     return {"status": "triggered"}

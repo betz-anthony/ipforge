@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- DHCP sync on large Microsoft DHCP servers no longer takes tens of minutes:
+  scope options, exclusions, lease duration and leases are fetched in batches
+  instead of several remote calls per scope. Scope settings are cached for an
+  hour (`scope_config_ttl_seconds` in the provider config) and refreshed
+  immediately by a manual sync.
+- A Microsoft DHCP scope with no router option no longer fails its gateway and
+  exclusion sync, and a failed IPv6 scope listing no longer drops the server's
+  IPv6 scopes from the cache.
 - The DHCP scope header's utilization and reservation count now reflect the
   whole scope (static reservations included) instead of the current page or
   search results.

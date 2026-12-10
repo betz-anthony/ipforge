@@ -82,6 +82,14 @@ class DHCPProvider(ABC):
         one. Default: not supported by this provider."""
         return None
 
+    def prefetch_scope_data(self, scope_ids: list[str], force: bool = False) -> None:
+        """Optional bulk hook, called once per sync pass before the per-scope
+        get_leases/get_scope_gateway/get_scope_exclusions/get_scope_config
+        calls. A provider whose per-scope calls are expensive can fetch
+        everything in a few round trips here and answer those calls from the
+        result. It may keep rarely-changing scope settings across passes;
+        force=True (a manual sync) refreshes them regardless. Default: no-op."""
+
     def get_scope_config(self, scope_id: str) -> DHCPScopeConfig:
         """Options and lease duration set on this scope. Default: not
         supported by this provider."""

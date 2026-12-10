@@ -1,5 +1,6 @@
 import logging
 import threading
+import time
 from winrm.exceptions import WinRMTransportError
 from app.core.mac import normalize_mac
 from app.core.dhcp_options import option_name
@@ -64,6 +65,14 @@ class MSDHCPProvider(DHCPProvider):
         self._dhcp_server = cfg.get("dhcp_server", "")
         self._session = None
         self._lock = threading.Lock()
+        # Rarely-changing per-scope settings, kept across sync passes and
+        # refreshed every scope_config_ttl_seconds (default 1h) or on a forced
+        # sync: {scope_id: {"options": [...], "exclusions": [...], "lease": int|None}}
+        self._config_ttl = int(cfg.get("scope_config_ttl_seconds", 3600))
+        self._config_cache: dict[str, dict] = {}
+        self._config_at: dict[str, float] = {}
+        # Leases for the current pass only, from prefetch_scope_data.
+        self._lease_cache: dict[str, list[DHCPReservation]] = {}
 
     @property
     def session(self):
@@ -142,7 +151,19 @@ class MSDHCPProvider(DHCPProvider):
     def get_leases(self, scope_id: str) -> list[DHCPReservation]:
         if _is_v6(scope_id):
             return self._get_v6_leases(scope_id)
+        cached = self._lease_cache.get(scope_id)
+        if cached is not None:
+            return cached
         return self._get_v4_leases(scope_id)
+
+    @staticmethod
+    def _v4_lease(scope_id: str, l: dict) -> DHCPReservation:
+        return DHCPReservation(
+            scope_id=scope_id,
+            ip_address=l["IPAddress"]["IPAddressToString"],
+            mac_address=_v4_client_mac(l.get("ClientId") or ""),
+            name=l.get("HostName") or "",
+        )
 
     def _get_v4_leases(self, scope_id: str) -> list[DHCPReservation]:
         out = self._run(
@@ -150,15 +171,7 @@ class MSDHCPProvider(DHCPProvider):
             f"-ComputerName {ps_quote(self._dhcp_server)} "
             "| ConvertTo-Json -Depth 3"
         )
-        return [
-            DHCPReservation(
-                scope_id=scope_id,
-                ip_address=l["IPAddress"]["IPAddressToString"],
-                mac_address=_v4_client_mac(l.get("ClientId") or ""),
-                name=l.get("HostName") or "",
-            )
-            for l in self._parse_json(out)
-        ]
+        return [self._v4_lease(scope_id, l) for l in self._parse_json(out)]
 
     def _get_v6_leases(self, scope_id: str) -> list[DHCPReservation]:
         out = self._run(
@@ -269,9 +282,128 @@ class MSDHCPProvider(DHCPProvider):
                 f"-ComputerName {ps_quote(self._dhcp_server)}"
             )
 
+    # Scopes per PowerShell round trip. Large enough to amortize WinRM session
+    # setup, small enough to stay well inside the 60s operation timeout. Leases
+    # use a smaller batch because one scope can hold thousands of them.
+    _PREFETCH_BATCH = 20
+    _LEASE_BATCH = 5
+
+    def prefetch_scope_data(self, scope_ids: list[str], force: bool = False) -> None:
+        """Bulk-fetch v4 scope data so a sync pass costs a handful of WinRM
+        round trips instead of several per scope (each opens its own remote
+        session and calls to one server are serialized).
+
+        Options, exclusions and lease duration rarely change, so they are
+        cached for scope_config_ttl_seconds and only stale or new scopes are
+        refetched (force=True refetches all). Leases are fetched every pass.
+        A scope with nothing configured (DHCP 20010) is a normal empty result;
+        any other error aborts that batch, so it can never be mistaken for
+        "nothing configured". A failed batch leaves whatever was cached (or
+        nothing, in which case the per-scope calls are used as a fallback)."""
+        ids = [s for s in scope_ids if not _is_v6(s)]
+        now = time.monotonic()
+        for gone in set(self._config_cache) - set(ids):
+            self._config_cache.pop(gone, None)
+            self._config_at.pop(gone, None)
+        stale = [s for s in ids
+                 if force or s not in self._config_cache
+                 or now - self._config_at.get(s, 0) >= self._config_ttl]
+        for i in range(0, len(stale), self._PREFETCH_BATCH):
+            self._prefetch_config(stale[i:i + self._PREFETCH_BATCH], now)
+
+        self._lease_cache = {}
+        for i in range(0, len(ids), self._LEASE_BATCH):
+            self._prefetch_leases(ids[i:i + self._LEASE_BATCH])
+
+    def _prefetch_config(self, batch: list[str], now: float) -> None:
+        server = ps_quote(self._dhcp_server)
+        ps = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"@({', '.join(ps_quote(s) for s in batch)}) | ForEach-Object {{\n"
+            "  $sid = $_\n"
+            "  $opts = @(); $excl = @(); $lease = $null\n"
+            f"  try {{ $opts = @(Get-DhcpServerv4OptionValue -ScopeId $sid -ComputerName {server}) }}\n"
+            "  catch { if (\"$($_.FullyQualifiedErrorId)\" -notmatch '20010') { throw } }\n"
+            f"  try {{ $excl = @(Get-DhcpServerv4ExclusionRange -ScopeId $sid -ComputerName {server}) }}\n"
+            "  catch { if (\"$($_.FullyQualifiedErrorId)\" -notmatch '20010') { throw } }\n"
+            f"  $sc = Get-DhcpServerv4Scope -ScopeId $sid -ComputerName {server}\n"
+            "  if ($sc) { $lease = [int]$sc.LeaseDuration.TotalSeconds }\n"
+            "  [pscustomobject]@{ ScopeId = $sid; LeaseSeconds = $lease; Options = $opts; Exclusions = $excl }\n"
+            "} | ConvertTo-Json -Depth 5"
+        )
+        try:
+            rows = self._parse_json(self._run(ps))
+        except Exception as e:
+            logger.warning("msdhcp %s: bulk scope settings fetch failed for %d scopes, "
+                           "using cached/per-scope data: %s", self.source, len(batch), e)
+            return
+        for r in rows:
+            sid = r.get("ScopeId")
+            if sid:
+                self._config_cache[sid] = {
+                    "options": r.get("Options") or [],
+                    "exclusions": r.get("Exclusions") or [],
+                    "lease": r.get("LeaseSeconds"),
+                }
+                self._config_at[sid] = now
+
+    def _prefetch_leases(self, batch: list[str]) -> None:
+        server = ps_quote(self._dhcp_server)
+        ps = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"@({', '.join(ps_quote(s) for s in batch)}) | ForEach-Object {{\n"
+            "  $sid = $_\n"
+            f"  try {{ Get-DhcpServerv4Lease -ScopeId $sid -ComputerName {server} | ForEach-Object {{\n"
+            "    [pscustomobject]@{ ScopeId = $sid; IPAddress = $_.IPAddress; ClientId = $_.ClientId; HostName = $_.HostName }\n"
+            "  } }\n"
+            "  catch { if (\"$($_.FullyQualifiedErrorId)\" -notmatch '20010') { throw } }\n"
+            "} | ConvertTo-Json -Depth 3"
+        )
+        try:
+            rows = self._parse_json(self._run(ps))
+        except Exception as e:
+            logger.warning("msdhcp %s: bulk lease fetch failed for %d scopes, "
+                           "using per-scope calls: %s", self.source, len(batch), e)
+            return
+        leases: dict[str, list[DHCPReservation]] = {sid: [] for sid in batch}
+        for l in rows:
+            sid = l.get("ScopeId")
+            if sid in leases:
+                leases[sid].append(self._v4_lease(sid, l))
+        self._lease_cache.update(leases)
+
+    @staticmethod
+    def _options_from(raw: list) -> list[DHCPScopeOption]:
+        options = []
+        for r in raw:
+            code = r.get("OptionId")
+            if code is None:
+                continue
+            value = ", ".join(str(v) for v in (r.get("Value") or []))
+            options.append(DHCPScopeOption(
+                code=int(code), name=option_name(int(code), r.get("Name") or ""), value=value,
+            ))
+        return sorted(options, key=lambda o: o.code)
+
+    @staticmethod
+    def _exclusions_from(raw: list) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for r in raw:
+            start = (r.get("StartRange") or {}).get("IPAddressToString")
+            end = (r.get("EndRange") or {}).get("IPAddressToString")
+            if start and end:
+                out.append((start, end))
+        return out
+
     def get_scope_gateway(self, scope_id: str) -> str | None:
         if _is_v6(scope_id):
             return None  # v4 only for this pass
+        pre = self._config_cache.get(scope_id)
+        if pre is not None:
+            for r in pre["options"]:
+                if r.get("OptionId") == 3 and r.get("Value"):
+                    return r["Value"][0]
+            return None
         try:
             out = self._run(
                 f"Get-DhcpServerv4OptionValue -OptionId 3 -ScopeId {ps_quote(scope_id)} "
@@ -291,6 +423,13 @@ class MSDHCPProvider(DHCPProvider):
     def get_scope_config(self, scope_id: str) -> DHCPScopeConfig:
         if _is_v6(scope_id):
             return DHCPScopeConfig()  # v4 only for this pass
+        pre = self._config_cache.get(scope_id)
+        if pre is not None:
+            lease = pre["lease"]
+            return DHCPScopeConfig(
+                options=self._options_from(pre["options"]),
+                lease_seconds=int(lease) if lease is not None else None,
+            )
         server, scope = ps_quote(self._dhcp_server), ps_quote(scope_id)
         # Without -All this returns only options set on the scope itself.
         try:
@@ -302,15 +441,7 @@ class MSDHCPProvider(DHCPProvider):
             if not _option_not_set(e):
                 raise
             out = "[]"  # scope defines no options
-        options = []
-        for r in self._parse_json(out):
-            code = r.get("OptionId")
-            if code is None:
-                continue
-            value = ", ".join(str(v) for v in (r.get("Value") or []))
-            options.append(DHCPScopeOption(
-                code=int(code), name=option_name(int(code), r.get("Name") or ""), value=value,
-            ))
+        options = self._options_from(self._parse_json(out))
         out = self._run(
             f"Get-DhcpServerv4Scope -ScopeId {scope} -ComputerName {server} "
             "| Select-Object @{n='LeaseSeconds';e={[int]$_.LeaseDuration.TotalSeconds}} "
@@ -320,20 +451,16 @@ class MSDHCPProvider(DHCPProvider):
         for r in self._parse_json(out):
             if r.get("LeaseSeconds") is not None:
                 lease = int(r["LeaseSeconds"])
-        return DHCPScopeConfig(options=sorted(options, key=lambda o: o.code), lease_seconds=lease)
+        return DHCPScopeConfig(options=options, lease_seconds=lease)
 
     def get_scope_exclusions(self, scope_id: str) -> list[tuple[str, str]]:
         if _is_v6(scope_id):
             return []  # v4 only for this pass
+        pre = self._config_cache.get(scope_id)
+        if pre is not None:
+            return self._exclusions_from(pre["exclusions"])
         out = self._run(
             f"Get-DhcpServerv4ExclusionRange -ScopeId {ps_quote(scope_id)} "
             f"-ComputerName {ps_quote(self._dhcp_server)} | ConvertTo-Json -Depth 3"
         )
-        results = self._parse_json(out)
-        exclusions: list[tuple[str, str]] = []
-        for r in results:
-            start = r.get("StartRange", {}).get("IPAddressToString")
-            end = r.get("EndRange", {}).get("IPAddressToString")
-            if start and end:
-                exclusions.append((start, end))
-        return exclusions
+        return self._exclusions_from(self._parse_json(out))

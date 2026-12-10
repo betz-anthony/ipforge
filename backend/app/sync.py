@@ -411,12 +411,13 @@ def sync_dns() -> None:
         _dns_lock.release()
 
 
-def sync_dhcp() -> None:
+def sync_dhcp(force_config: bool = False) -> None:
     if not _dhcp_lock.acquire(blocking=False):
         logger.info("DHCP sync already running, skipping")
         return
     db = SessionLocal()
     try:
+        t0 = time.monotonic()
         _set_status(db, "dhcp", "running")
         from app.providers.registry import get_dhcp_providers
         providers = get_dhcp_providers()
@@ -461,6 +462,24 @@ def sync_dhcp() -> None:
                             ))
                 db.commit()
 
+        logger.info("DHCP sync: %d scopes from %d providers (%.1fs)",
+                    len(scope_list), len(providers), time.monotonic() - t0)
+
+        # Providers whose per-scope calls are expensive fetch them in bulk here;
+        # the gateway/exclusion/config phases below then answer from that.
+        def _prefetch(p):
+            ids = [s.scope_id for q, s in scope_list if q is p]
+            if ids:
+                p.prefetch_scope_data(ids, force=force_config)
+
+        with ThreadPoolExecutor(max_workers=len(providers) or 1) as ex:
+            for f in as_completed([ex.submit(_prefetch, p) for p in providers]):
+                try:
+                    f.result()
+                except Exception as e:
+                    logger.error("DHCP prefetch_scope_data: %s", e)
+        logger.info("DHCP sync: bulk scope data fetched (%.1fs)", time.monotonic() - t0)
+
         def _fetch_leases(p, scope_id):
             return p, scope_id, p.get_leases(scope_id)
 
@@ -482,6 +501,8 @@ def sync_dhcp() -> None:
                         source=p.source, synced_at=now,
                     ))
                 db.commit()
+
+        logger.info("DHCP sync: leases cached (%.1fs)", time.monotonic() - t0)
 
         # Scope-defined options + lease duration. A fetch failure for one scope
         # keeps whatever the last good sync cached for it.
@@ -505,6 +526,8 @@ def sync_dhcp() -> None:
                     synced_at=now,
                 ))
                 db.commit()
+
+        logger.info("DHCP sync: scope config cached (%.1fs)", time.monotonic() - t0)
 
         try:
             with _ipam_write_lock:
@@ -569,6 +592,7 @@ def sync_dhcp() -> None:
             _auto_populate_from_cache(db)
             _backfill_dhcp_providers(db)
         _set_status(db, "dhcp", "ok")
+        logger.info("DHCP sync finished (%.1fs)", time.monotonic() - t0)
     except Exception as e:
         logger.error("DHCP sync failed: %s", e, exc_info=True)
         emit("sync_error", "sync:dhcp", {"provider": "dhcp", "error": str(e)})
@@ -578,10 +602,10 @@ def sync_dhcp() -> None:
         _dhcp_lock.release()
 
 
-def sync_all() -> None:
+def sync_all(force_config: bool = False) -> None:
     with ThreadPoolExecutor(max_workers=2) as ex:
         f1 = ex.submit(sync_dns)
-        f2 = ex.submit(sync_dhcp)
+        f2 = ex.submit(sync_dhcp, force_config)
         f1.result()
         f2.result()
     # Recompute drift now that the cache reflects current actual state. Run it in
